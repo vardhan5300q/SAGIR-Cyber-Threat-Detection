@@ -1,63 +1,117 @@
-"""
-Vanguard Sentinel — Incident Report Route
-GET /api/report/generate — Generates a markdown incident report from the current graph state.
-"""
+
+"""SAGIR - Global and incident-specific report generation."""
+
+import json
+import sqlite3
+import uuid
+
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
+
 from backend.graph.neo4j_client import neo4j_client
 from backend.models.schemas import IncidentReportResponse, GraphStat
-from datetime import datetime
+
+from backend.agentic.approval_store import (
+    DEFAULT_DB_PATH,
+    get_approval,
+)
+
+from backend.agentic.audit_store import list_audit_events
+from backend.agentic.incident_store import get_incident
+from backend.agentic.response_executor import get_execution
+from backend.agentic.response_verification import (
+    verify_response_execution,
+)
+from backend.agentic.chronological_investigation import (
+    investigate_chronologically,
+)
+
 
 router = APIRouter()
 
 
-@router.get("/api/report/generate", response_model=IncidentReportResponse)
-async def generate_incident_report() -> IncidentReportResponse:
-    """Generate a markdown incident report from the current graph state.
+def _safe(value: Any) -> str:
+    """Convert values into safe, readable Markdown text."""
 
-    Queries the Neo4j knowledge graph for:
-    - Entity statistics (node counts by label)
-    - Active threat actor activity (attacks on assets)
-    - Vulnerability assessments (CVEs linked to assets)
-    - Containment actions (isolated assets)
+    if value is None:
+        return "N/A"
 
-    Returns:
-        A dictionary containing the markdown report, generation timestamp,
-        and raw graph statistics.
-    """
+    text = str(value)
+    return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def _get_execution_by_id(execution_id: str) -> dict | None:
+    """Retrieve an execution using its persisted execution ID."""
+
+    connection = sqlite3.connect(str(DEFAULT_DB_PATH), timeout=10)
+    connection.row_factory = sqlite3.Row
+
     try:
-        # ─── Query graph statistics ──────────────────────────
-        stats: list[dict] = neo4j_client.run_cypher("""
+        row = connection.execute(
+            """
+            SELECT *
+            FROM response_executions
+            WHERE execution_id = ?
+            """,
+            (execution_id,),
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        result = dict(row)
+        result["result"] = json.loads(result.pop("result_json"))
+
+        return result
+
+    finally:
+        connection.close()
+
+
+def _section(title: str) -> str:
+    return f"\n## {title}\n\n"
+
+
+@router.get(
+    "/api/report/generate",
+    response_model=IncidentReportResponse,
+)
+async def generate_incident_report() -> IncidentReportResponse:
+    """Generate the existing global Neo4j report."""
+
+    try:
+        stats = neo4j_client.run_cypher("""
             MATCH (n)
             WITH labels(n)[0] AS label, count(*) AS count
             RETURN label, count ORDER BY count DESC
         """)
 
-        # ─── Query critical threats ──────────────────────────
-        threats: list[dict] = neo4j_client.run_cypher("""
+        threats = neo4j_client.run_cypher("""
             MATCH (ta:ThreatActor)-[r]->(a:Asset)
-            RETURN ta.name AS actor, type(r) AS action, a.hostname AS target
+            RETURN ta.name AS actor, type(r) AS action,
+                   a.hostname AS target
             LIMIT 20
         """)
 
-        # ─── Query vulnerabilities ───────────────────────────
-        vulns: list[dict] = neo4j_client.run_cypher("""
+        vulns = neo4j_client.run_cypher("""
             MATCH (v:Vulnerability)-[r]->(a:Asset)
-            RETURN v.cve_id AS cve, v.severity AS severity, a.hostname AS affected_asset
+            RETURN v.cve_id AS cve, v.severity AS severity,
+                   a.hostname AS affected_asset
             LIMIT 20
         """)
 
-        # ─── Query isolated assets ───────────────────────────
-        isolated: list[dict] = neo4j_client.run_cypher("""
+        isolated = neo4j_client.run_cypher("""
             MATCH (a:Asset {isolated: true})
             RETURN a.hostname AS hostname
         """)
 
-        # ─── Build markdown report ───────────────────────────
-        now: str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        report_id: str = f"RPT-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        now = datetime.now(timezone.utc).isoformat()
+        report_id = f"RPT-{uuid.uuid4().hex[:16]}"
 
-        report: str = f"""# 🛡️ Vanguard Sentinel — Incident Report
+        report = f"""# SAGIR - Global Incident Report
 
 **Generated:** {now}
 **Classification:** CONFIDENTIAL
@@ -67,63 +121,536 @@ async def generate_incident_report() -> IncidentReportResponse:
 
 ## Executive Summary
 
-This automated incident report was generated by the Vanguard Sentinel threat
-intelligence platform. It provides a point-in-time snapshot of the current
-knowledge graph state, including entity statistics, active threat actor
-activity, vulnerability assessments, and containment actions.
+This report provides a point-in-time snapshot of the SAGIR
+Neo4j knowledge graph.
 
 ## Graph Statistics
 
 | Entity Type | Count |
-|-------------|-------|
+|---|---:|
 """
 
-        for s in stats:
-            report += f"| {s['label']} | {s['count']} |\n"
+        for item in stats:
+            report += (
+                f"| {_safe(item.get('label'))} "
+                f"| {_safe(item.get('count'))} |\n"
+            )
 
-        # ─── Threat actors section ───────────────────────────
-        report += "\n## Active Threat Actors\n\n"
+        report += _section("Active Threat Actor Relationships")
+
         if threats:
-            report += "| Threat Actor | Action | Target Asset |\n"
-            report += "|--------------|--------|--------------|\n"
-            for t in threats:
-                report += f"| {t['actor']} | {t['action']} | {t['target']} |\n"
-        else:
-            report += "No active threat actor activity detected.\n"
+            report += "| Threat Actor | Relationship | Target Asset |\n"
+            report += "|---|---|---|\n"
 
-        # ─── Vulnerabilities section ─────────────────────────
-        report += "\n## Vulnerability Assessment\n\n"
+            for item in threats:
+                report += (
+                    f"| {_safe(item.get('actor'))} "
+                    f"| {_safe(item.get('action'))} "
+                    f"| {_safe(item.get('target'))} |\n"
+                )
+        else:
+            report += "No linked threat actor relationships were found.\n"
+
+        report += _section("Vulnerability Assessment")
+
         if vulns:
-            report += "| CVE ID | Severity | Affected Asset |\n"
-            report += "|--------|----------|----------------|\n"
-            for v in vulns:
-                severity = v.get("severity", "N/A") or "N/A"
-                report += f"| {v['cve']} | {severity} | {v['affected_asset']} |\n"
+            report += "| CVE | Severity | Affected Asset |\n"
+            report += "|---|---|---|\n"
+
+            for item in vulns:
+                report += (
+                    f"| {_safe(item.get('cve'))} "
+                    f"| {_safe(item.get('severity'))} "
+                    f"| {_safe(item.get('affected_asset'))} |\n"
+                )
         else:
             report += "No vulnerabilities currently linked to assets.\n"
 
-        # ─── Containment section ─────────────────────────────
-        report += "\n## Containment Actions\n\n"
-        if isolated:
-            report += "The following assets have been isolated:\n\n"
-            for i in isolated:
-                report += f"- 🔒 `{i['hostname']}`\n"
-        else:
-            report += "No assets currently isolated.\n"
+        report += _section("Asset Isolation")
 
-        # ─── Footer ─────────────────────────────────────────
-        report += "\n---\n\n*Report generated by Vanguard Sentinel v0.2.0*\n"
+        if isolated:
+            for item in isolated:
+                report += f"- `{_safe(item.get('hostname'))}`\n"
+        else:
+            report += "No assets are currently marked as isolated.\n"
+
+        report += (
+            "\n---\n\n"
+            "*Generated by SAGIR. Graph relationships do not "
+            "independently establish malicious activity.*\n"
+        )
 
         return IncidentReportResponse(
             report=report,
             generated_at=now,
             report_id=report_id,
-            stats=[GraphStat(label=s["label"], count=s["count"]) for s in stats],
+            stats=[
+                GraphStat(
+                    label=item["label"],
+                    count=item["count"],
+                )
+                for item in stats
+            ],
         )
 
-    except Exception as e:
+    except Exception as exc:
         raise HTTPException(
             status_code=500,
-            detail=f"Report generation failed: {str(e)}",
+            detail=f"Report generation failed: {str(exc)}",
         )
 
+
+@router.get("/api/report/incident/{incident_id}")
+async def generate_incident_specific_report(
+    incident_id: str,
+):
+    """Generate a consolidated report for one saved incident."""
+
+    try:
+        incident = get_incident(incident_id)
+
+        if incident is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Incident not found.",
+            )
+
+        generated_at = datetime.now(timezone.utc).isoformat()
+        report_id = f"RPT-{uuid.uuid4().hex[:16]}"
+
+        report = f"""# SAGIR - Incident Investigation Report
+
+**Report ID:** {report_id}
+**Generated:** {generated_at}
+**Incident ID:** {_safe(incident.get('incident_id'))}
+**Classification:** CONFIDENTIAL
+
+---
+
+## 1. Incident Overview
+
+| Field | Value |
+|---|---|
+| Incident ID | {_safe(incident.get('incident_id'))} |
+| Source IP | {_safe(incident.get('source_ip'))} |
+| Status | {_safe(incident.get('status'))} |
+| Verification Status | {_safe(incident.get('verification_status'))} |
+| Created By | {_safe(incident.get('created_by'))} |
+| Created At | {_safe(incident.get('created_at'))} |
+| Last Updated | {_safe(incident.get('updated_at'))} |
+
+**Description:** {_safe(incident.get('description'))}
+
+**Resolution Details:** {_safe(incident.get('resolution_details'))}
+
+"""
+
+        # -------------------------------------------------
+        # 2. Chronological investigation and graph findings
+        # -------------------------------------------------
+
+        investigation = None
+        investigation_error = None
+
+        try:
+            investigation = investigate_chronologically(
+                source_ip=incident["source_ip"],
+            )
+        except Exception as exc:
+            investigation_error = type(exc).__name__
+
+        report += _section("2. Chronological Event Timeline")
+
+        if investigation:
+            summary = investigation.get("summary", {})
+
+            report += (
+                f"- Total events: {_safe(summary.get('total_events'))}\n"
+                f"- Findings: {_safe(summary.get('total_findings'))}\n"
+                f"- Heuristic risk score: {_safe(summary.get('risk_score'))}\n"
+                f"- Heuristic risk level: {_safe(summary.get('risk_level'))}\n"
+                f"- Potential suspicious sequence detected: "
+                f"{_safe(summary.get('attack_chain_detected'))}\n\n"
+            )
+
+            timeline = investigation.get("timeline", [])
+
+            if timeline:
+                report += (
+                    "| Sequence | Timestamp | Event Type | "
+                    "Source IP | Event ID |\n"
+                    "|---:|---|---|---|---|\n"
+                )
+
+                for event in timeline:
+                    report += (
+                        f"| {_safe(event.get('sequence'))} "
+                        f"| {_safe(event.get('timestamp'))} "
+                        f"| {_safe(event.get('event_type'))} "
+                        f"| {_safe(event.get('source_ip'))} "
+                        f"| {_safe(event.get('event_id'))} |\n"
+                    )
+            else:
+                report += "No timeline events were returned.\n"
+        else:
+            report += (
+                "Chronological investigation unavailable. "
+                f"Reason: {_safe(investigation_error)}\n"
+            )
+
+        # -------------------------------------------------
+        # 3. Correlation findings
+        # -------------------------------------------------
+
+        report += _section("3. Threat Correlation Findings")
+
+        findings = (
+            investigation.get("findings", [])
+            if investigation else []
+        )
+
+        if findings:
+            for index, finding in enumerate(findings, start=1):
+                report += (
+                    f"### Finding {index}: "
+                    f"{_safe(finding.get('title') or finding.get('finding_type'))}\n\n"
+                    f"- Type: {_safe(finding.get('finding_type'))}\n"
+                    f"- Confidence: {_safe(finding.get('confidence'))}\n"
+                    f"- Description: {_safe(finding.get('description'))}\n"
+                    f"- Supporting events: "
+                    f"{_safe(', '.join(finding.get('event_ids', [])))}\n\n"
+                )
+        else:
+            report += "No correlation findings were available.\n"
+
+        # -------------------------------------------------
+        # 4. Graph investigation
+        # -------------------------------------------------
+
+        report += _section("4. Graph Investigation")
+
+        graph = (
+            investigation.get("graph", {})
+            if investigation else {}
+        )
+
+        if graph:
+            attack_paths = graph.get("attack_paths", [])
+
+            report += (
+                f"- Investigation depth: "
+                f"{_safe(graph.get('investigation_depth'))}\n"
+                f"- Related assets: "
+                f"{len(graph.get('related_assets', []))}\n"
+                f"- Related vulnerabilities: "
+                f"{len(graph.get('related_vulnerabilities', []))}\n"
+                f"- Related threat actors: "
+                f"{len(graph.get('related_threat_actors', []))}\n"
+                f"- Structural graph paths: "
+                f"{len(attack_paths)}\n\n"
+            )
+
+            if attack_paths:
+                # Group paths by their relationship-pattern description.
+                pattern_counts = Counter(
+                    str(
+                        path.get("description")
+                        or "Unspecified pattern"
+                    )
+                    for path in attack_paths
+                )
+
+                report += "### Relationship Pattern Summary\n\n"
+
+                report += (
+                    f"- Total structural paths: {len(attack_paths)}\n"
+                    f"- Distinct relationship patterns: "
+                    f"{len(pattern_counts)}\n\n"
+                )
+
+                report += (
+                    "| Relationship Pattern | Occurrences |\n"
+                    "|---|---:|\n"
+                )
+
+                for pattern, count in pattern_counts.most_common():
+                    report += (
+                        f"| {_safe(pattern)} "
+                        f"| {count} |\n"
+                    )
+
+                # Show a maximum of five representative patterns.
+                report += "\n### Representative Graph Paths\n\n"
+
+                top_patterns = pattern_counts.most_common(5)
+
+                for index, (pattern, count) in enumerate(
+                    top_patterns,
+                    start=1,
+                ):
+                    report += (
+                        f"**Pattern {index}:** {_safe(pattern)}\n\n"
+                        f"- Occurrences: {count}\n\n"
+                    )
+
+                remaining = len(pattern_counts) - len(top_patterns)
+
+                if remaining > 0:
+                    report += (
+                        f"*{remaining} additional relationship patterns "
+                        "are included in the summary table above.*\n\n"
+                    )
+
+            else:
+                report += "No graph paths were returned.\n"
+
+        else:
+            report += "Graph investigation data unavailable.\n"
+
+        # -------------------------------------------------
+        # 5. Recommendations and approval records
+        # -------------------------------------------------
+
+        recommendation_ids = incident.get("recommendation_ids", [])
+        approvals = []
+
+        report += _section("5. Response Recommendations and Approvals")
+
+        if recommendation_ids:
+            for recommendation_id in recommendation_ids:
+                approval = get_approval(recommendation_id)
+
+                if approval is None:
+                    report += (
+                        f"### {_safe(recommendation_id)}\n\n"
+                        "No matching approval record was found. "
+                        "The incident contains this ID as a reference only.\n\n"
+                    )
+                    continue
+
+                approvals.append(approval)
+                recommendation = approval.get("recommendation", {})
+
+                report += (
+                    f"### {_safe(recommendation_id)}\n\n"
+                    f"- Finding: {_safe(recommendation.get('finding_type'))}\n"
+                    f"- Title: {_safe(recommendation.get('title'))}\n"
+                    f"- Action type: {_safe(recommendation.get('action_type'))}\n"
+                    f"- Priority: {_safe(recommendation.get('priority'))}\n"
+                    f"- Approval status: {_safe(approval.get('status'))}\n"
+                    f"- Submitted by: {_safe(approval.get('submitted_by'))}\n"
+                    f"- Reviewer: {_safe(approval.get('reviewer_id'))}\n"
+                    f"- Decision reason: {_safe(approval.get('decision_reason'))}\n"
+                    f"- Decision time: {_safe(approval.get('decided_at'))}\n\n"
+                )
+
+                steps = recommendation.get("steps", [])
+
+                if steps:
+                    report += "**Recommended review steps:**\n\n"
+
+                    for step in steps:
+                        report += f"- {_safe(step)}\n"
+
+                    report += "\n"
+
+        else:
+            report += "No recommendations are linked to this incident.\n"
+
+        # -------------------------------------------------
+        # 6. Execution records and verification
+        # -------------------------------------------------
+
+        report += _section("6. Response Execution and Verification")
+
+        execution_ids = incident.get("execution_ids", [])
+
+        if execution_ids:
+            for execution_id in execution_ids:
+                execution = _get_execution_by_id(execution_id)
+
+                if execution is None:
+                    report += (
+                        f"### {_safe(execution_id)}\n\n"
+                        "No matching persisted execution was found.\n\n"
+                    )
+                    continue
+
+                recommendation_id = execution.get("recommendation_id")
+
+                verification = verify_response_execution(
+                    recommendation_id
+                )
+
+                result = execution.get("result", {})
+
+                report += (
+                    f"### {_safe(execution_id)}\n\n"
+                    f"- Recommendation ID: {_safe(recommendation_id)}\n"
+                    f"- Execution status: {_safe(execution.get('execution_status'))}\n"
+                    f"- Execution mode: {_safe(execution.get('execution_mode'))}\n"
+                    f"- Action type: {_safe(execution.get('action_type'))}\n"
+                    f"- Started: {_safe(execution.get('started_at'))}\n"
+                    f"- Completed: {_safe(execution.get('completed_at'))}\n"
+                    f"- Verification status: "
+                    f"{_safe(verification.get('verification_status'))}\n"
+                    f"- Execution record verified: "
+                    f"{_safe(verification.get('execution_verified'))}\n"
+                    f"- Simulation only: {_safe(result.get('simulated'))}\n"
+                    f"- System changed: {_safe(result.get('system_changed'))}\n"
+                    f"- Network changed: {_safe(result.get('network_changed'))}\n"
+                    f"- Firewall changed: {_safe(result.get('firewall_changed'))}\n"
+                    f"- Real-world mitigation verified: "
+                    f"{_safe(verification.get('real_world_mitigation_verified'))}\n\n"
+                )
+
+        else:
+            report += "No execution IDs are linked to this incident.\n"
+
+        # -------------------------------------------------
+        # 7. Audit history
+        # -------------------------------------------------
+
+        report += _section("7. Response Audit Events")
+
+        audit_events = []
+
+        for recommendation_id in recommendation_ids:
+            audit_events.extend(
+                list_audit_events(
+                    recommendation_id=recommendation_id,
+                    limit=500,
+                )
+            )
+
+        # Remove duplicates and display oldest first.
+        unique_audit = {
+            item["audit_id"]: item
+            for item in audit_events
+        }
+
+        audit_events = sorted(
+            unique_audit.values(),
+            key=lambda item: (
+                item.get("occurred_at", ""),
+                item.get("audit_id", ""),
+            ),
+        )
+
+        if audit_events:
+            report += (
+                "| Time | Event | Actor | Source IP | Recommendation | Execution |\n"
+                "|---|---|---|---|---|---|\n"
+            )
+
+            for event in audit_events:
+                report += (
+                    f"| {_safe(event.get('occurred_at'))} "
+                    f"| {_safe(event.get('event_type'))} "
+                    f"| {_safe(event.get('actor'))} "
+                    f"| {_safe(event.get('source_ip'))} "
+                    f"| {_safe(event.get('recommendation_id'))} "
+                    f"| {_safe(event.get('execution_id'))} |\n"
+                )
+
+        else:
+            report += "No matching response audit events were found.\n"
+
+        # -------------------------------------------------
+        # 8. Incident history and notes
+        # -------------------------------------------------
+
+        report += _section("8. Incident History and Investigation Notes")
+
+        history = incident.get("history", [])
+
+        if history:
+            for item in history:
+                details = item.get("details", {})
+
+                report += (
+                    f"### {_safe(item.get('event_type'))}\n\n"
+                    f"- Time: {_safe(item.get('occurred_at'))}\n"
+                    f"- Actor: {_safe(item.get('actor'))}\n"
+                )
+
+                if item.get("event_type") == "investigation_note_added":
+                    report += (
+                        f"- Note: {_safe(details.get('note'))}\n"
+                    )
+                else:
+                    report += (
+                        f"- Details: {_safe(json.dumps(details, sort_keys=True))}\n"
+                    )
+
+                report += "\n"
+
+        else:
+            report += "No incident history entries were found.\n"
+
+        # -------------------------------------------------
+        # 9. Limitations and conclusion
+        # -------------------------------------------------
+
+        report += _section("9. Limitations and Interpretation")
+
+        limitations = [
+            "A correlation finding indicates a configured suspicious pattern; it does not prove malicious activity.",
+            "The risk score is heuristic and is not a probability.",
+            "Graph paths represent structural relationships and do not independently prove an attack sequence.",
+            "Event observations are not independently verified unless explicitly established by another trusted process.",
+            "Approval reviewer identifiers are self-reported by the current demo API and are not authenticated identities.",
+            "Execution records describe dry-run simulations. No firewall, host, account, or network changes were performed.",
+            "Simulation verification confirms the stored dry-run record, not real-world threat mitigation.",
+            "Audit records are application-level logs and are not cryptographically tamper-proof.",
+        ]
+
+        for limitation in limitations:
+            report += f"- {limitation}\n"
+
+        report += (
+            "\n---\n\n"
+            "**Conclusion:** This report summarizes the evidence and workflow "
+            "records currently associated with this incident. Manual security "
+            "review is required before making conclusions about real-world "
+            "malicious activity or remediation.\n\n"
+            "*Generated by SAGIR Incident Management and Response Reporting.*\n"
+        )
+
+        return {
+            "status": "success",
+            "report_id": report_id,
+            "incident_id": incident_id,
+            "generated_at": generated_at,
+            "report_format": "markdown",
+            "report": report,
+            "data_summary": {
+                "recommendations": len(recommendation_ids),
+                "approvals_found": len(approvals),
+                "executions_linked": len(execution_ids),
+                "audit_events": len(audit_events),
+                "incident_history_entries": len(history),
+                "timeline_events": (
+                    len(investigation.get("timeline", []))
+                    if investigation else 0
+                ),
+                "correlation_findings": len(findings),
+                "graph_paths": len(graph.get("attack_paths", [])),
+                "graph_relationship_patterns": (
+                    len(pattern_counts) if graph and attack_paths else 0
+                ),
+            },
+            "limitations": limitations,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Incident report generation failed: "
+                f"{type(exc).__name__}"
+            ),
+        )

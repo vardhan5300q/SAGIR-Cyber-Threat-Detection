@@ -3,10 +3,16 @@
 
 Uses SQLite to persist response recommendations and approval decisions.
 This module does not execute response actions.
+
+Phase 5.4 integration:
+- Records approval_submitted after a new submission.
+- Records approval_decided after an approval or rejection.
 """
 
 import json
 import sqlite3
+
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -44,7 +50,7 @@ def initialize_approval_db(
 ) -> None:
     """Create the approval table if it does not exist."""
 
-    with _connect(db_path) as connection:
+    with closing(_connect(db_path)) as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS response_approvals (
                 recommendation_id TEXT PRIMARY KEY,
@@ -79,6 +85,30 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return result
 
 
+def _record_approval_audit(
+    event_type: str,
+    recommendation_id: str,
+    actor: str,
+    source_ip: str,
+    details: dict[str, Any],
+    db_path: Optional[Path] = None,
+) -> None:
+    """Record an approval audit event without a circular import."""
+
+    # Local import is intentional because audit_store imports
+    # DEFAULT_DB_PATH from this module.
+    from backend.agentic.audit_store import record_audit_event
+
+    record_audit_event(
+        event_type=event_type,
+        recommendation_id=recommendation_id,
+        actor=actor,
+        source_ip=source_ip,
+        details=details,
+        db_path=db_path,
+    )
+
+
 def submit_recommendation(
     recommendation: dict[str, Any],
     submitted_by: str,
@@ -87,7 +117,7 @@ def submit_recommendation(
     """Save a recommendation as pending approval.
 
     Submitting the same recommendation ID again returns the existing
-    approval record instead of creating a duplicate.
+    approval record without creating another audit submission event.
     """
 
     recommendation_id = str(
@@ -115,14 +145,15 @@ def submit_recommendation(
     initialize_approval_db(db_path)
 
     now = _utc_now()
+
     recommendation_json = json.dumps(
         recommendation,
         sort_keys=True,
         separators=(",", ":"),
     )
 
-    with _connect(db_path) as connection:
-        connection.execute(
+    with closing(_connect(db_path)) as connection:
+        cursor = connection.execute(
             """
             INSERT OR IGNORE INTO response_approvals (
                 recommendation_id,
@@ -143,6 +174,8 @@ def submit_recommendation(
             ),
         )
 
+        inserted = cursor.rowcount == 1
+
         row = connection.execute(
             """
             SELECT *
@@ -157,7 +190,23 @@ def submit_recommendation(
     if row is None:
         raise RuntimeError("Unable to retrieve submitted approval")
 
-    return _row_to_dict(row)
+    result = _row_to_dict(row)
+
+    # Audit only genuinely new submissions.
+    if inserted:
+        _record_approval_audit(
+            event_type="approval_submitted",
+            recommendation_id=recommendation_id,
+            actor=submitted_by,
+            source_ip=source_ip,
+            details={
+                "approval_status": "pending",
+                "submitted_at": now,
+            },
+            db_path=db_path,
+        )
+
+    return result
 
 
 def get_approval(
@@ -168,7 +217,7 @@ def get_approval(
 
     initialize_approval_db(db_path)
 
-    with _connect(db_path) as connection:
+    with closing(_connect(db_path)) as connection:
         row = connection.execute(
             """
             SELECT *
@@ -200,7 +249,7 @@ def list_approvals(
 
     initialize_approval_db(db_path)
 
-    with _connect(db_path) as connection:
+    with closing(_connect(db_path)) as connection:
         if status:
             rows = connection.execute(
                 """
@@ -252,7 +301,7 @@ def decide_approval(
 
     decided_at = _utc_now()
 
-    with _connect(db_path) as connection:
+    with closing(_connect(db_path)) as connection:
         cursor = connection.execute(
             """
             UPDATE response_approvals
@@ -307,4 +356,21 @@ def decide_approval(
     if row is None:
         raise RuntimeError("Unable to retrieve approval decision")
 
-    return _row_to_dict(row)
+    result = _row_to_dict(row)
+
+    # Record the decision after the approval transaction commits.
+    _record_approval_audit(
+        event_type="approval_decided",
+        recommendation_id=recommendation_id,
+        actor=reviewer_id,
+        source_ip=result["source_ip"],
+        details={
+            "decision": decision,
+            "approval_status": decision,
+            "decision_reason": reason,
+            "decided_at": decided_at,
+        },
+        db_path=db_path,
+    )
+
+    return result

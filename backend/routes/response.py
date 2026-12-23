@@ -1,6 +1,6 @@
 
 """SAGIR Phase 5 - Response recommendations, approvals,
-controlled execution and audit logging.
+controlled execution, audit logging and verification.
 """
 
 from typing import Literal, Optional
@@ -31,6 +31,10 @@ from backend.agentic.response_executor import (
 from backend.agentic.audit_store import (
     list_audit_events,
     get_audit_event,
+)
+
+from backend.agentic.response_verification import (
+    verify_response_execution,
 )
 
 
@@ -387,4 +391,30 @@ async def get_response_audit_event(audit_id: str):
         raise HTTPException(
             status_code=503,
             detail="Unable to retrieve audit event.",
+        )
+
+
+# ---------------------------------------------------------
+# Phase 5.5.2 - Response Execution Verification API
+# ---------------------------------------------------------
+
+@router.get("/api/response/verify/{recommendation_id}")
+async def verify_response(recommendation_id: str):
+    """Verify a saved response execution record."""
+
+    try:
+        return verify_response_execution(
+            recommendation_id=recommendation_id
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Response verification service is unavailable.",
         )

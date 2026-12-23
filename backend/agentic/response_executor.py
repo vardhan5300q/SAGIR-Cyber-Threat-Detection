@@ -5,9 +5,14 @@ Only approved recommendations can be processed.
 All supported actions are simulated.
 No host, firewall, account, or network changes occur.
 
-Phase 5.4 adds audit events for execution requests,
-completed executions, rejected requests, failures,
-and duplicate execution attempts.
+Phase 5.4 audit logging records:
+- Execution requests
+- Completed executions
+- Rejected requests
+- Execution failures
+- Duplicate execution attempts
+
+Audit events include the system actor and source IP when available.
 """
 
 import json
@@ -74,14 +79,21 @@ def _record_execution_audit(
     recommendation_id: str,
     execution_id: str | None = None,
     details: dict[str, Any] | None = None,
+    source_ip: str | None = None,
     db_path: Path | None = None,
 ) -> None:
-    """Record an execution-related audit event."""
+    """Record an execution-related audit event.
+
+    The actor is recorded as 'system' because this execution
+    workflow does not authenticate the API caller.
+    """
 
     record_audit_event(
         event_type=event_type,
         recommendation_id=recommendation_id,
         execution_id=execution_id,
+        actor="system",
+        source_ip=source_ip,
         details=details or {},
         db_path=db_path,
     )
@@ -169,19 +181,44 @@ def execute_dry_run(
 
     recommendation_id = recommendation_id.strip()
 
+    # Initialize both database tables.
+    initialize_approval_db(db_path)
+    initialize_execution_db(db_path)
+
+    # Retrieve source IP before recording the request.
+    # This read happens outside the execution transaction.
+    # The approval status will be checked again inside the transaction.
+    context_connection = _connect(db_path)
+
+    try:
+        approval_context = context_connection.execute(
+            """
+            SELECT source_ip
+            FROM response_approvals
+            WHERE recommendation_id = ?
+            """,
+            (recommendation_id,),
+        ).fetchone()
+
+        source_ip = (
+            approval_context["source_ip"]
+            if approval_context is not None
+            else None
+        )
+
+    finally:
+        context_connection.close()
+
     # Record that an execution request was received.
     _record_execution_audit(
         event_type="execution_requested",
         recommendation_id=recommendation_id,
+        source_ip=source_ip,
         details={
             "execution_mode": "dry_run",
         },
         db_path=db_path,
     )
-
-    # Initialize both database tables.
-    initialize_approval_db(db_path)
-    initialize_execution_db(db_path)
 
     connection = _connect(db_path)
 
@@ -189,7 +226,7 @@ def execute_dry_run(
         # Serialize execution attempts to prevent concurrent duplicates.
         connection.execute("BEGIN IMMEDIATE")
 
-        # Retrieve the approval record.
+        # Retrieve and recheck the approval record.
         approval = connection.execute(
             """
             SELECT
@@ -217,6 +254,9 @@ def execute_dry_run(
 
             raise LookupError("Approval record not found")
 
+        # Use the authoritative source IP from the transaction.
+        source_ip = approval["source_ip"]
+
         # Only approved recommendations can be executed.
         if approval["status"] != "approved":
             connection.rollback()
@@ -224,6 +264,7 @@ def execute_dry_run(
             _record_execution_audit(
                 event_type="execution_rejected",
                 recommendation_id=recommendation_id,
+                source_ip=source_ip,
                 details={
                     "reason": "approval_not_granted",
                     "approval_status": approval["status"],
@@ -246,6 +287,7 @@ def execute_dry_run(
             _record_execution_audit(
                 event_type="execution_rejected",
                 recommendation_id=recommendation_id,
+                source_ip=source_ip,
                 details={
                     "reason": "human_approval_requirement_missing",
                 },
@@ -263,6 +305,7 @@ def execute_dry_run(
             _record_execution_audit(
                 event_type="execution_rejected",
                 recommendation_id=recommendation_id,
+                source_ip=source_ip,
                 details={
                     "reason": "invalid_execution_mode",
                 },
@@ -282,6 +325,7 @@ def execute_dry_run(
             _record_execution_audit(
                 event_type="execution_rejected",
                 recommendation_id=recommendation_id,
+                source_ip=source_ip,
                 details={
                     "reason": "unsupported_action",
                     "action_type": str(action_type),
@@ -319,9 +363,13 @@ def execute_dry_run(
                 event_type="duplicate_execution_attempt",
                 recommendation_id=recommendation_id,
                 execution_id=result["execution_id"],
+                source_ip=source_ip,
                 details={
                     "execution_status": result["execution_status"],
-                    "message": "Existing execution returned; no new execution created.",
+                    "message": (
+                        "Existing execution returned; "
+                        "no new execution created."
+                    ),
                 },
                 db_path=db_path,
             )
@@ -406,9 +454,13 @@ def execute_dry_run(
         _record_execution_audit(
             event_type="execution_failed",
             recommendation_id=recommendation_id,
+            source_ip=source_ip,
             details={
                 "error_type": type(exc).__name__,
-                "message": "An unexpected error occurred during dry-run execution.",
+                "message": (
+                    "An unexpected error occurred during "
+                    "dry-run execution."
+                ),
             },
             db_path=db_path,
         )
@@ -423,6 +475,7 @@ def execute_dry_run(
         event_type="execution_completed",
         recommendation_id=recommendation_id,
         execution_id=execution_result["execution_id"],
+        source_ip=source_ip,
         details={
             "execution_status": execution_result["execution_status"],
             "execution_mode": execution_result["execution_mode"],
