@@ -1,9 +1,13 @@
 
-"""SAGIR Phase 5.3 - Controlled dry-run response executor.
+"""SAGIR Phase 5.3 and 5.4 - Controlled response execution.
 
 Only approved recommendations can be processed.
 All supported actions are simulated.
 No host, firewall, account, or network changes occur.
+
+Phase 5.4 adds audit events for execution requests,
+completed executions, rejected requests, failures,
+and duplicate execution attempts.
 """
 
 import json
@@ -18,6 +22,8 @@ from backend.agentic.approval_store import (
     DEFAULT_DB_PATH,
     initialize_approval_db,
 )
+
+from backend.agentic.audit_store import record_audit_event
 
 
 SUPPORTED_ACTIONS = {
@@ -63,6 +69,24 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     return connection
 
 
+def _record_execution_audit(
+    event_type: str,
+    recommendation_id: str,
+    execution_id: str | None = None,
+    details: dict[str, Any] | None = None,
+    db_path: Path | None = None,
+) -> None:
+    """Record an execution-related audit event."""
+
+    record_audit_event(
+        event_type=event_type,
+        recommendation_id=recommendation_id,
+        execution_id=execution_id,
+        details=details or {},
+        db_path=db_path,
+    )
+
+
 def initialize_execution_db(
     db_path: Path | None = None,
 ) -> None:
@@ -95,6 +119,11 @@ def get_execution(
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Retrieve an existing execution result."""
+
+    if not recommendation_id or not recommendation_id.strip():
+        raise ValueError("recommendation_id is required")
+
+    recommendation_id = recommendation_id.strip()
 
     initialize_execution_db(db_path)
 
@@ -140,7 +169,17 @@ def execute_dry_run(
 
     recommendation_id = recommendation_id.strip()
 
-    # Initialize both tables in the same SQLite database.
+    # Record that an execution request was received.
+    _record_execution_audit(
+        event_type="execution_requested",
+        recommendation_id=recommendation_id,
+        details={
+            "execution_mode": "dry_run",
+        },
+        db_path=db_path,
+    )
+
+    # Initialize both database tables.
     initialize_approval_db(db_path)
     initialize_execution_db(db_path)
 
@@ -155,6 +194,7 @@ def execute_dry_run(
             """
             SELECT
                 recommendation_id,
+                source_ip,
                 status,
                 recommendation_json
             FROM response_approvals
@@ -164,10 +204,33 @@ def execute_dry_run(
         ).fetchone()
 
         if approval is None:
+            connection.rollback()
+
+            _record_execution_audit(
+                event_type="execution_rejected",
+                recommendation_id=recommendation_id,
+                details={
+                    "reason": "approval_record_not_found",
+                },
+                db_path=db_path,
+            )
+
             raise LookupError("Approval record not found")
 
         # Only approved recommendations can be executed.
         if approval["status"] != "approved":
+            connection.rollback()
+
+            _record_execution_audit(
+                event_type="execution_rejected",
+                recommendation_id=recommendation_id,
+                details={
+                    "reason": "approval_not_granted",
+                    "approval_status": approval["status"],
+                },
+                db_path=db_path,
+            )
+
             raise ApprovalRequiredError(
                 "Only approved recommendations can be executed"
             )
@@ -178,12 +241,34 @@ def execute_dry_run(
 
         # Validate human approval requirement.
         if recommendation.get("requires_human_approval") is not True:
+            connection.rollback()
+
+            _record_execution_audit(
+                event_type="execution_rejected",
+                recommendation_id=recommendation_id,
+                details={
+                    "reason": "human_approval_requirement_missing",
+                },
+                db_path=db_path,
+            )
+
             raise ApprovalRequiredError(
                 "Recommendation must require human approval"
             )
 
         # Only recommendation-only items are eligible.
         if recommendation.get("execution_mode") != "recommendation_only":
+            connection.rollback()
+
+            _record_execution_audit(
+                event_type="execution_rejected",
+                recommendation_id=recommendation_id,
+                details={
+                    "reason": "invalid_execution_mode",
+                },
+                db_path=db_path,
+            )
+
             raise ApprovalRequiredError(
                 "Recommendation is not eligible for dry-run execution"
             )
@@ -192,6 +277,18 @@ def execute_dry_run(
         action_type = recommendation.get("action_type")
 
         if action_type not in SUPPORTED_ACTIONS:
+            connection.rollback()
+
+            _record_execution_audit(
+                event_type="execution_rejected",
+                recommendation_id=recommendation_id,
+                details={
+                    "reason": "unsupported_action",
+                    "action_type": str(action_type),
+                },
+                db_path=db_path,
+            )
+
             raise UnsupportedActionError(
                 "Unsupported response action"
             )
@@ -216,6 +313,18 @@ def execute_dry_run(
             result["duplicate_request"] = True
 
             connection.commit()
+
+            # Record the repeated execution attempt.
+            _record_execution_audit(
+                event_type="duplicate_execution_attempt",
+                recommendation_id=recommendation_id,
+                execution_id=result["execution_id"],
+                details={
+                    "execution_status": result["execution_status"],
+                    "message": "Existing execution returned; no new execution created.",
+                },
+                db_path=db_path,
+            )
 
             return result
 
@@ -270,7 +379,7 @@ def execute_dry_run(
 
         connection.commit()
 
-        return {
+        execution_result = {
             "execution_id": execution_id,
             "recommendation_id": recommendation_id,
             "execution_status": "dry_run_completed",
@@ -282,9 +391,48 @@ def execute_dry_run(
             "result": simulated_result,
         }
 
-    except Exception:
+    except (
+        LookupError,
+        ApprovalRequiredError,
+        UnsupportedActionError,
+    ):
+        # These rejection events were already recorded above.
+        raise
+
+    except Exception as exc:
         connection.rollback()
+
+        # Record an unexpected execution failure.
+        _record_execution_audit(
+            event_type="execution_failed",
+            recommendation_id=recommendation_id,
+            details={
+                "error_type": type(exc).__name__,
+                "message": "An unexpected error occurred during dry-run execution.",
+            },
+            db_path=db_path,
+        )
+
         raise
 
     finally:
         connection.close()
+
+    # Record completion after the execution transaction is committed.
+    _record_execution_audit(
+        event_type="execution_completed",
+        recommendation_id=recommendation_id,
+        execution_id=execution_result["execution_id"],
+        details={
+            "execution_status": execution_result["execution_status"],
+            "execution_mode": execution_result["execution_mode"],
+            "action_type": execution_result["action_type"],
+            "simulated": True,
+            "system_changed": False,
+            "network_changed": False,
+            "firewall_changed": False,
+        },
+        db_path=db_path,
+    )
+
+    return execution_result

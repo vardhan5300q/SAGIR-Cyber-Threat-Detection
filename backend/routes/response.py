@@ -1,5 +1,7 @@
 
-"""SAGIR Phase 5 - Response recommendations, approvals and execution."""
+"""SAGIR Phase 5 - Response recommendations, approvals,
+controlled execution and audit logging.
+"""
 
 from typing import Literal, Optional
 
@@ -24,6 +26,11 @@ from backend.agentic.response_executor import (
     get_execution,
     ApprovalRequiredError,
     UnsupportedActionError,
+)
+
+from backend.agentic.audit_store import (
+    list_audit_events,
+    get_audit_event,
 )
 
 
@@ -84,7 +91,7 @@ async def get_response_recommendations(
 
 @router.post("/api/response/approvals")
 async def create_approval(payload: ApprovalSubmission):
-    """Submit an existing server-generated recommendation for review."""
+    """Submit a server-generated recommendation for review."""
 
     try:
         correlation = correlate_source_ip(
@@ -206,11 +213,7 @@ async def make_approval_decision(
     recommendation_id: str,
     payload: ApprovalDecision,
 ):
-    """Approve or reject a pending recommendation.
-
-    This endpoint records a decision only.
-    It does not execute response actions.
-    """
+    """Approve or reject a pending recommendation."""
 
     try:
         return decide_approval(
@@ -247,11 +250,7 @@ async def make_approval_decision(
     "/api/response/execute/{recommendation_id}"
 )
 async def execute_response_dry_run(recommendation_id: str):
-    """Execute an approved recommendation in dry-run mode only.
-
-    Only approved recommendations can enter the executor.
-    No actual system, firewall, account, or network changes occur.
-    """
+    """Execute an approved recommendation in dry-run mode only."""
 
     try:
         return execute_dry_run(recommendation_id)
@@ -315,4 +314,77 @@ async def get_response_execution(recommendation_id: str):
         raise HTTPException(
             status_code=503,
             detail="Unable to retrieve execution record.",
+        )
+
+
+# ---------------------------------------------------------
+# Phase 5.4 - List Response Audit Events
+# ---------------------------------------------------------
+
+@router.get("/api/response/audit")
+async def get_response_audit(
+    recommendation_id: Optional[str] = None,
+    event_type: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    """Retrieve response audit events with optional filters."""
+
+    try:
+        events = list_audit_events(
+            recommendation_id=recommendation_id,
+            event_type=event_type,
+            limit=limit,
+        )
+
+        return {
+            "status": "success",
+            "total": len(events),
+            "audit_events": events,
+        }
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve response audit events.",
+        )
+
+
+# ---------------------------------------------------------
+# Phase 5.4 - Retrieve Individual Audit Event
+# ---------------------------------------------------------
+
+@router.get("/api/response/audit/{audit_id}")
+async def get_response_audit_event(audit_id: str):
+    """Retrieve one audit event using its audit ID."""
+
+    try:
+        event = get_audit_event(audit_id)
+
+        if event is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Audit event not found.",
+            )
+
+        return event
+
+    except HTTPException:
+        raise
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve audit event.",
         )
