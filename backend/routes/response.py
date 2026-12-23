@@ -1,5 +1,5 @@
 
-"""SAGIR Phase 5 - Response recommendations and human approvals."""
+"""SAGIR Phase 5 - Response recommendations, approvals and execution."""
 
 from typing import Literal, Optional
 
@@ -7,9 +7,11 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from backend.agentic.threat_correlation import correlate_source_ip
+
 from backend.agentic.response_recommendations import (
     generate_response_recommendations,
 )
+
 from backend.agentic.approval_store import (
     submit_recommendation,
     get_approval,
@@ -17,8 +19,20 @@ from backend.agentic.approval_store import (
     decide_approval,
 )
 
+from backend.agentic.response_executor import (
+    execute_dry_run,
+    get_execution,
+    ApprovalRequiredError,
+    UnsupportedActionError,
+)
+
+
 router = APIRouter()
 
+
+# ---------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------
 
 class ApprovalSubmission(BaseModel):
     source_ip: str
@@ -32,6 +46,10 @@ class ApprovalDecision(BaseModel):
     reason: Optional[str] = Field(default="", max_length=1000)
 
 
+# ---------------------------------------------------------
+# Phase 5.1 - Response Recommendations
+# ---------------------------------------------------------
+
 @router.get("/api/response/recommendations/{source_ip}")
 async def get_response_recommendations(
     source_ip: str,
@@ -44,10 +62,14 @@ async def get_response_recommendations(
             source_ip=source_ip,
             limit=limit,
         )
+
         return generate_response_recommendations(correlation)
 
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
 
     except Exception:
         raise HTTPException(
@@ -55,6 +77,10 @@ async def get_response_recommendations(
             detail="Response recommendation service is unavailable.",
         )
 
+
+# ---------------------------------------------------------
+# Phase 5.2 - Submit Recommendation for Human Approval
+# ---------------------------------------------------------
 
 @router.post("/api/response/approvals")
 async def create_approval(payload: ApprovalSubmission):
@@ -65,6 +91,7 @@ async def create_approval(payload: ApprovalSubmission):
             source_ip=payload.source_ip,
             limit=200,
         )
+
         result = generate_response_recommendations(correlation)
 
         recommendation = next(
@@ -91,7 +118,10 @@ async def create_approval(payload: ApprovalSubmission):
         raise
 
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
 
     except Exception:
         raise HTTPException(
@@ -99,6 +129,10 @@ async def create_approval(payload: ApprovalSubmission):
             detail="Unable to submit approval request.",
         )
 
+
+# ---------------------------------------------------------
+# Phase 5.2 - List Approval Records
+# ---------------------------------------------------------
 
 @router.get("/api/response/approvals")
 async def get_approvals(
@@ -108,7 +142,10 @@ async def get_approvals(
     """List approval records, optionally filtered by status."""
 
     try:
-        records = list_approvals(status=status, limit=limit)
+        records = list_approvals(
+            status=status,
+            limit=limit,
+        )
 
         return {
             "status": "success",
@@ -117,7 +154,10 @@ async def get_approvals(
         }
 
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
 
     except Exception:
         raise HTTPException(
@@ -125,6 +165,10 @@ async def get_approvals(
             detail="Unable to retrieve approval records.",
         )
 
+
+# ---------------------------------------------------------
+# Phase 5.2 - Get Individual Approval
+# ---------------------------------------------------------
 
 @router.get("/api/response/approvals/{recommendation_id}")
 async def get_approval_record(recommendation_id: str):
@@ -150,6 +194,10 @@ async def get_approval_record(recommendation_id: str):
             detail="Unable to retrieve approval record.",
         )
 
+
+# ---------------------------------------------------------
+# Phase 5.2 - Human Approval Decision
+# ---------------------------------------------------------
 
 @router.post(
     "/api/response/approvals/{recommendation_id}/decision"
@@ -179,10 +227,92 @@ async def make_approval_decision(
         )
 
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        )
 
     except Exception:
         raise HTTPException(
             status_code=503,
             detail="Unable to record approval decision.",
+        )
+
+
+# ---------------------------------------------------------
+# Phase 5.3 - Controlled Dry-Run Execution
+# ---------------------------------------------------------
+
+@router.post(
+    "/api/response/execute/{recommendation_id}"
+)
+async def execute_response_dry_run(recommendation_id: str):
+    """Execute an approved recommendation in dry-run mode only.
+
+    Only approved recommendations can enter the executor.
+    No actual system, firewall, account, or network changes occur.
+    """
+
+    try:
+        return execute_dry_run(recommendation_id)
+
+    except LookupError:
+        raise HTTPException(
+            status_code=404,
+            detail="Approval record not found.",
+        )
+
+    except ApprovalRequiredError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=str(exc),
+        )
+
+    except UnsupportedActionError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Dry-run execution service is unavailable.",
+        )
+
+
+# ---------------------------------------------------------
+# Phase 5.3 - Retrieve Execution Result
+# ---------------------------------------------------------
+
+@router.get(
+    "/api/response/executions/{recommendation_id}"
+)
+async def get_response_execution(recommendation_id: str):
+    """Retrieve the saved dry-run execution result."""
+
+    try:
+        result = get_execution(recommendation_id)
+
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Execution record not found.",
+            )
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve execution record.",
         )
