@@ -1,6 +1,7 @@
 
 """
 Vanguard Sentinel — Live Data Pipeline Routes
+
 Webhook endpoints for ingesting real log data from external sources:
   - POST /api/ingest/webhook
   - POST /api/ingest/webhook/batch
@@ -9,6 +10,7 @@ Webhook endpoints for ingesting real log data from external sources:
   - POST /api/ingest/suricata
   - POST /api/ingest/suricata/batch
   - GET  /api/graph-investigation/{source_ip}
+  - GET  /api/chronological-investigation/{source_ip}
 
 Each ingestion endpoint parses incoming data, writes to Neo4j + ChromaDB,
 and broadcasts a NEW_EVENT over WebSockets.
@@ -28,6 +30,11 @@ from backend.ingestion.suricata import normalize_suricata_event
 # Phase 4: Graph investigation
 from backend.agentic.graph_investigation import investigate_source_ip
 
+# Phase 4.2: Chronological graph correlation
+from backend.agentic.chronological_investigation import (
+    investigate_chronologically,
+)
+
 router = APIRouter()
 
 
@@ -35,6 +42,7 @@ router = APIRouter()
 
 class WebhookLog(BaseModel):
     """Generic structured log entry from any source."""
+
     event_type: str
     severity: str = "medium"
     source_ip: Optional[str] = None
@@ -50,6 +58,7 @@ class WebhookLog(BaseModel):
 
 class SyslogEntry(BaseModel):
     """Standard syslog message."""
+
     facility: Optional[int] = None
     severity: Optional[int] = None
     hostname: str
@@ -60,6 +69,7 @@ class SyslogEntry(BaseModel):
 
 class CloudTrailEvent(BaseModel):
     """Simplified AWS CloudTrail event."""
+
     eventName: str
     eventSource: str
     awsRegion: Optional[str] = None
@@ -72,11 +82,13 @@ class CloudTrailEvent(BaseModel):
 
 class BatchWebhookPayload(BaseModel):
     """Accept multiple logs at once for batch ingestion."""
+
     logs: List[WebhookLog]
 
 
 class SuricataBatchPayload(BaseModel):
     """Bounded batch of decoded Suricata EVE JSON objects."""
+
     events: List[dict] = Field(..., min_length=1, max_length=50)
 
 
@@ -84,6 +96,7 @@ class SuricataBatchPayload(BaseModel):
 
 async def _persist_and_broadcast(event: dict):
     """Persist an event using the canonical ontology and broadcast it."""
+
     event_id = event.get("id") or str(uuid.uuid4())
     event["id"] = event_id
 
@@ -301,6 +314,7 @@ async def _persist_and_broadcast(event: dict):
 @router.post("/api/ingest/webhook")
 async def ingest_webhook(log: WebhookLog):
     """Ingest a single structured log entry from any webhook source."""
+
     event = log.model_dump()
     event["id"] = str(uuid.uuid4())[:8]
     event["timestamp"] = (
@@ -319,6 +333,7 @@ async def ingest_webhook(log: WebhookLog):
 @router.post("/api/ingest/webhook/batch")
 async def ingest_webhook_batch(payload: BatchWebhookPayload):
     """Ingest multiple log entries at once."""
+
     results = []
 
     for log in payload.logs:
@@ -550,4 +565,40 @@ def graph_investigation(
         raise HTTPException(
             status_code=503,
             detail="Graph investigation is currently unavailable.",
+        )
+
+
+# ─── Phase 4.2: Chronological Investigation Endpoint ──────
+
+@router.get("/api/chronological-investigation/{source_ip}")
+def chronological_investigation(
+    source_ip: str,
+    limit: int = 200,
+    depth: int = 3,
+    max_paths: int = 50,
+):
+    """Combine chronological event correlation with graph investigation.
+
+    Returns an ordered event timeline, correlated findings,
+    heuristic risk assessment, and related graph evidence.
+    """
+
+    try:
+        return investigate_chronologically(
+            source_ip=source_ip,
+            limit=limit,
+            depth=depth,
+            max_paths=max_paths,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Chronological investigation is currently unavailable.",
         )
