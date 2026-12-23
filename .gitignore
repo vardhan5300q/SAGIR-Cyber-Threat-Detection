@@ -8,3 +8,5 @@ __pycache__/
 chroma_db/
 *.log
 .DS_Store
+# SAGIR approval database
+backend/data/

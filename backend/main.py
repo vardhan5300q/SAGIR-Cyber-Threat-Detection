@@ -95,6 +95,7 @@ from backend.routes.search import router as search_router
 from backend.routes.stream import router as stream_router
 from backend.routes.pipeline import router as pipeline_router
 from backend.routes.report import router as report_router
+from backend.routes.response import router as response_router
 
 app.include_router(ingest_router, tags=["Ingestion"])
 app.include_router(query_router, tags=["Query"])
@@ -104,6 +105,7 @@ app.include_router(stream_router, tags=["Streaming"])
 app.include_router(pipeline_router, tags=["Pipeline"])
 app.include_router(report_router, tags=["Report"])
 app.include_router(correlation_router, tags=["Threat Correlation"])
+app.include_router(response_router, tags=["Incident Response"])
 
 
 # ─── Root ─────────────────────────────────────────────────
